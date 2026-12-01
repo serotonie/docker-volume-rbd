@@ -1,13 +1,12 @@
 package dockerVolumeRbd
 
 import (
-	"github.com/sirupsen/logrus"
-	"github.com/docker/go-plugins-helpers/volume"
-	"strconv"
 	"fmt"
+	"github.com/docker/go-plugins-helpers/volume"
+	"github.com/sirupsen/logrus"
 	"os"
+	"strconv"
 )
-
 
 func (d *rbdDriver) Create(r *volume.CreateRequest) error {
 	logrus.Infof("volume-rbd Name=%s Request=Create", r.Name)
@@ -15,7 +14,10 @@ func (d *rbdDriver) Create(r *volume.CreateRequest) error {
 	d.Lock()
 	defer d.Unlock()
 
-    var err error
+	if err := validateVolumeName(r.Name); err != nil {
+		return err
+	}
+	var err error
 	var fstype string = os.Getenv("VOLUME_FSTYPE")
 	var mkfsOptions string = os.Getenv("VOLUME_MKFS_OPTIONS")
 	size, err := strconv.ParseUint(os.Getenv("VOLUME_SIZE"), 10, 64)
@@ -48,13 +50,12 @@ func (d *rbdDriver) Create(r *volume.CreateRequest) error {
 			mkfsOptions = val
 
 		case "pool":
-		    // ignored ... backward compatibility
+			// ignored ... backward compatibility
 
 		default:
 			return fmt.Errorf("unknown option %q", val)
 		}
 	}
-
 
 	err = d.Connect()
 	if err != nil {
@@ -69,23 +70,21 @@ func (d *rbdDriver) Create(r *volume.CreateRequest) error {
 
 	if exists {
 		return fmt.Errorf("volume-rbd Name=%s Request=Create Message=skipping image create: ceph rbd image exists.", r.Name)
-    }
+	}
 
-    err = d.CreateRbdImage(r.Name, size, order, fstype, mkfsOptions)
-    if err != nil {
-        return fmt.Errorf("volume-rbd Name=%s Request=Create Message=unable to create ceph rbd image: %s", r.Name, err)
-    }
+	err = d.CreateRbdImage(r.Name, size, order, fstype, mkfsOptions)
+	if err != nil {
+		return fmt.Errorf("volume-rbd Name=%s Request=Create Message=unable to create ceph rbd image: %s", r.Name, err)
+	}
 
 	return nil
 }
-
 
 func (d *rbdDriver) List() (*volume.ListResponse, error) {
 	logrus.Infof("volume-rbd Request=List")
 
 	d.Lock()
 	defer d.Unlock()
-
 
 	err := d.Connect()
 	if err != nil {
@@ -105,7 +104,6 @@ func (d *rbdDriver) List() (*volume.ListResponse, error) {
 
 	return &volume.ListResponse{Volumes: vols}, nil
 }
-
 
 func (d *rbdDriver) Get(r *volume.GetRequest) (*volume.GetResponse, error) {
 	logrus.Infof("volume-rbd Name=%s Request=Get", r.Name)
@@ -131,19 +129,37 @@ func (d *rbdDriver) Get(r *volume.GetRequest) (*volume.GetResponse, error) {
 	return &volume.GetResponse{Volume: &volume.Volume{Name: r.Name, Mountpoint: d.GetMountPointPath(r.Name)}}, nil
 }
 
-
 func (d *rbdDriver) Remove(r *volume.RemoveRequest) error {
 	logrus.Infof("volume-rbd Name=%s Request=Create", r.Name)
 
 	d.Lock()
 	defer d.Unlock()
 
-	err := d.Connect()
+	if err := validateVolumeName(r.Name); err != nil {
+		return err
+	}
+	if d.mounts[r.Name] != nil {
+		return fmt.Errorf("volume %s has active mount references", r.Name)
+	}
+	mounted, err := d.isMounted(r.Name)
+	if err != nil {
+		return fmt.Errorf("cannot inspect mount for %s: %w", r.Name, err)
+	}
+	if mounted {
+		return fmt.Errorf("volume %s is mounted; refusing to remove it", r.Name)
+	}
+	mapped, err := d.isMapped(r.Name)
+	if err != nil {
+		return fmt.Errorf("cannot inspect mappings for %s: %w", r.Name, err)
+	}
+	if mapped {
+		return fmt.Errorf("volume %s is mapped; refusing to remove it", r.Name)
+	}
+	err = d.Connect()
 	if err != nil {
 		return fmt.Errorf("volume-rbd Name=%s Request=Remove Message=unable to connect to rbd pool: %s", r.Name, err)
 	}
 	defer d.Shutdown()
-
 
 	err, exists := d.RbdImageExists(r.Name)
 	if err != nil {
@@ -152,20 +168,14 @@ func (d *rbdDriver) Remove(r *volume.RemoveRequest) error {
 
 	if exists {
 
-        err = d.FreeUpRbdImage(r.Name)
-        if err != nil {
-            return fmt.Errorf("volume-rbd Name=%s Request=Remove Message=unable to free up rbd image: %s", r.Name, err)
-        }
-
-        err = d.RemoveRbdImageWithRetries(r.Name)
-        if err != nil {
-            return fmt.Errorf("volume-rbd Name=%s Request=Remove Message=unable to remove rbd image: %s", r.Name, err)
-        }
+		err = d.RemoveRbdImageWithRetries(r.Name)
+		if err != nil {
+			return fmt.Errorf("volume-rbd Name=%s Request=Remove Message=unable to remove rbd image: %s", r.Name, err)
+		}
 	}
 
 	return nil
 }
-
 
 func (d *rbdDriver) Path(r *volume.PathRequest) (*volume.PathResponse, error) {
 	logrus.Infof("volume-rbd Name=%s Request=Path", r.Name)
@@ -191,21 +201,16 @@ func (d *rbdDriver) Path(r *volume.PathRequest) (*volume.PathResponse, error) {
 	return &volume.PathResponse{Mountpoint: d.GetMountPointPath(r.Name)}, nil
 }
 
-
 func (d *rbdDriver) Mount(r *volume.MountRequest) (*volume.MountResponse, error) {
 	logrus.Infof("volume-rbd Name=%s Request=Mount", r.Name)
 
 	d.Lock()
 	defer d.Unlock()
 
-	var err error
-
-	if r.Name == "" {
-		return &volume.MountResponse{}, fmt.Errorf("volume-rbd Name=%s Request=Mount Message=volume state not found", r.Name)
+	if d.mounts == nil {
+		d.mounts = make(mountTracker)
 	}
-
-
-	err, mountpoint := d.MountRbdImage(r.Name)
+	mountpoint, err := d.mounts.mount(d, r.Name, r.ID)
 	if err != nil {
 		return &volume.MountResponse{}, fmt.Errorf("volume-rbd Name=%s Request=Mount Message= %s", r.Name, err)
 	}
@@ -213,22 +218,14 @@ func (d *rbdDriver) Mount(r *volume.MountRequest) (*volume.MountResponse, error)
 	return &volume.MountResponse{Mountpoint: mountpoint}, nil
 }
 
-
 func (d *rbdDriver) Unmount(r *volume.UnmountRequest) error {
 	logrus.Infof("volume-rbd Name=%s Request=Unmount", r.Name)
 
 	d.Lock()
 	defer d.Unlock()
 
-
-	err := d.FreeUpRbdImage(r.Name)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return d.mounts.unmount(d, r.Name, r.ID)
 }
-
 
 func (d *rbdDriver) Capabilities() *volume.CapabilitiesResponse {
 	logrus.Infof("volume-rbd Request=Capabilities")
@@ -239,4 +236,3 @@ func (d *rbdDriver) Capabilities() *volume.CapabilitiesResponse {
 		},
 	}
 }
-

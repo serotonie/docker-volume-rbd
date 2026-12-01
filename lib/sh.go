@@ -1,58 +1,43 @@
 package dockerVolumeRbd
 
 import (
-	"time"
+	"context"
+	"errors"
+	"fmt"
+	"os"
 	"os/exec"
 	"strings"
-	"errors"
+	"syscall"
+	"time"
 )
 
+var defaultShellTimeout = 2 * time.Minute
 
-var (
-	defaultShellTimeout = 2 * 60 * time.Second
-)
+func shWithTimeout(timeout time.Duration, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 
-// sh is a simple os.exec Command tool, returns trimmed string output
-func sh(name string, args ...string) (string, error) {
-	cmd := exec.Command(name, args...)
-
-	out, err := cmd.Output()
-	return strings.Trim(string(out), " \n"), err
-}
-
-// ShResult used for channel in timeout
-type ShResult struct {
-	Output string // STDOUT
-	Err    error  // go error, not STDERR
-}
-
-
-
-
-// shWithTimeout will run the Cmd and wait for the specified duration
-func shWithTimeout(howLong time.Duration, name string, args ...string) (string, error) {
-
-	// set up the results channel
-	resultsChan := make(chan ShResult, 1)
-
-	// fire up the goroutine for the actual shell command
-	go func() {
-		out, err := sh(name, args...)
-		resultsChan <- ShResult{Output: out, Err: err}
-	}()
-
-	select {
-	case res := <-resultsChan:
-		return res.Output, res.Err
-	case <-time.After(howLong):
-		return "", errors.New("timeout reached")
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
 	}
-
-	return "", nil
+	out, err := cmd.Output()
+	if err != nil {
+		err = errors.Join(err, ctx.Err())
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+			return "", fmt.Errorf("%s: %w: %s", name, err, strings.TrimSpace(string(exitErr.Stderr)))
+		}
+		return "", fmt.Errorf("%s: %w", name, err)
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
-
-// shWithDefaultTimeout will use the defaultShellTimeout so you dont have to pass one
 func shWithDefaultTimeout(name string, args ...string) (string, error) {
 	return shWithTimeout(defaultShellTimeout, name, args...)
 }

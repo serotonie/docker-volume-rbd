@@ -1,0 +1,150 @@
+package dockerVolumeRbd
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+type fakeMountBackend struct {
+	mounted    bool
+	mapped     bool
+	mounts     int
+	unmounts   int
+	verifyErr  error
+	unmountErr error
+}
+
+func (b *fakeMountBackend) isMounted(string) (bool, error) { return b.mounted, nil }
+func (b *fakeMountBackend) isMapped(string) (bool, error)  { return b.mapped, nil }
+func (b *fakeMountBackend) verifyMountedDevice(string, string) error {
+	if !b.mounted {
+		return errors.New("not mounted")
+	}
+	return b.verifyErr
+}
+func (b *fakeMountBackend) MountRbdImage(string) (string, string, error) {
+	b.mounts++
+	b.mounted = true
+	return "/mnt/volumes/test", "/dev/rbd1", nil
+}
+func (b *fakeMountBackend) FreeUpRbdImage(string, string) error {
+	b.unmounts++
+	if b.unmountErr != nil {
+		return b.unmountErr
+	}
+	b.mounted = false
+	return nil
+}
+
+func TestMountTrackerReferences(t *testing.T) {
+	m := make(mountTracker)
+	b := &fakeMountBackend{}
+	for _, id := range []string{"a", "a", "b"} {
+		if _, err := m.mount(b, "test", id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if b.mounts != 1 {
+		t.Fatalf("mounted %d times, want 1", b.mounts)
+	}
+	if err := m.unmount(b, "test", "unknown"); err == nil {
+		t.Fatal("unknown ID should not unmount")
+	}
+	if err := m.unmount(b, "test", "a"); err != nil {
+		t.Fatal(err)
+	}
+	if b.unmounts != 0 || !b.mounted {
+		t.Fatal("detached a volume with another active reference")
+	}
+	if err := m.unmount(b, "test", "b"); err != nil {
+		t.Fatal(err)
+	}
+	if b.unmounts != 1 || b.mounted {
+		t.Fatal("last reference did not detach the volume")
+	}
+}
+
+func TestMountTrackerFailsClosed(t *testing.T) {
+	b := &fakeMountBackend{mounted: true}
+	m := make(mountTracker)
+	if _, err := m.mount(b, "test", "a"); err == nil {
+		t.Fatal("untracked mount accepted after restart")
+	}
+	if err := m.unmount(b, "test", "a"); err == nil || b.unmounts != 0 {
+		t.Fatal("untracked mount detached after restart")
+	}
+	b.mounted = false
+	b.mapped = true
+	if _, err := m.mount(b, "test", "a"); err == nil {
+		t.Fatal("untracked mapping accepted after restart")
+	}
+	b.mapped = false
+	if _, err := m.mount(b, "test", "a"); err != nil {
+		t.Fatal(err)
+	}
+
+	b.verifyErr = errors.New("different device")
+	if err := m.unmount(b, "test", "a"); err == nil || b.unmounts != 0 {
+		t.Fatal("mismatched mount was detached")
+	}
+	b.verifyErr = nil
+	b.unmountErr = errors.New("busy")
+	if err := m.unmount(b, "test", "a"); err == nil || m["test"] == nil {
+		t.Fatal("failed cleanup must retain the reference")
+	}
+}
+
+func TestMappedImageAt(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "1")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range map[string]string{"pool": "pool\n", "pool_ns": "ns\n", "name": "volume\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tt := range []struct {
+		namespace string
+		want      bool
+	}{{"ns", true}, {"other", false}, {"", false}} {
+		got, err := mappedImageAt(root, "pool", tt.namespace, "volume")
+		if err != nil || got != tt.want {
+			t.Fatalf("namespace %q: mapped = %v, err = %v", tt.namespace, got, err)
+		}
+	}
+	if err := os.Remove(filepath.Join(dir, "name")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mappedImageAt(root, "pool", "ns", "volume"); err == nil {
+		t.Fatal("incomplete sysfs entry accepted")
+	}
+}
+
+func TestMountInfoContainsEscapedPath(t *testing.T) {
+	info := "26 21 8:1 / /mnt/a\\040b rw - ext4 /dev/rbd1 rw\n"
+	mounted, err := mountInfoContains(strings.NewReader(info), "/mnt/a b")
+	if err != nil || !mounted {
+		t.Fatalf("mounted = %v, err = %v", mounted, err)
+	}
+	if _, err := mountInfoContains(strings.NewReader("invalid\n"), "/mnt/a"); err == nil {
+		t.Fatal("malformed mountinfo accepted")
+	}
+}
+
+func TestInvalidMountRequests(t *testing.T) {
+	m := make(mountTracker)
+	b := &fakeMountBackend{}
+	for _, name := range []string{"", ".", "..", "../test", "a/b"} {
+		if _, err := m.mount(b, name, "id"); err == nil {
+			t.Fatalf("accepted volume name %q", name)
+		}
+	}
+	if _, err := m.mount(b, "test", ""); err == nil {
+		t.Fatal("accepted empty mount ID")
+	}
+}
