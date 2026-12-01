@@ -2,6 +2,11 @@
 
 Docker Engine managed plugin to for RBD volumes.
 
+This fork targets Ceph Tentacle and is not yet validated for production or
+automatic crash failover. In particular, the existing mapping behavior does not
+guarantee exclusive filesystem access. Do not replace a running plugin without
+testing recovery and fencing on an isolated cluster.
+
 This plugins is managed using Docker Engine plugin system.
 [https://docs.docker.com/engine/extend/](https://docs.docker.com/engine/extend/)
 
@@ -251,11 +256,26 @@ Incompatible backwards changes:
 
 ## Developing
 
-You can build and publish the plugin with:
+Open this repository in the included devcontainer to obtain Go and the Ceph
+Tentacle development libraries. The devcontainer does not mount host Ceph
+configuration or devices. Run unit tests without a cluster:
 
 ```bash
-make all
+go test ./...
 ```
+
+The devcontainer sets the `tentacle` go-ceph build tag via `GOFLAGS`. When
+building outside it, use `go test -tags tentacle ./...`. The runtime Dockerfile
+also builds with that tag and uses Tentacle client libraries.
+
+Build the runtime image without installing or enabling a plugin:
+
+```bash
+docker build -t docker-volume-rbd:tentacle .
+```
+
+The legacy `make all` and `make upgrade` targets create, remove, or upgrade
+Docker plugins and are not safe to run on a production host.
 
 ### Vendor dependencies
 

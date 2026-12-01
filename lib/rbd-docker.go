@@ -18,8 +18,14 @@ func (d *rbdDriver) Create(r *volume.CreateRequest) error {
     var err error
 	var fstype string = os.Getenv("VOLUME_FSTYPE")
 	var mkfsOptions string = os.Getenv("VOLUME_MKFS_OPTIONS")
-	var size  uint64 = os.Getenv("VOLUME_SIZE")
-	var order os.Getenv("VOLUME_ORDER")
+	size, err := strconv.ParseUint(os.Getenv("VOLUME_SIZE"), 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid VOLUME_SIZE: %w", err)
+	}
+	order, err := strconv.Atoi(os.Getenv("VOLUME_ORDER"))
+	if err != nil {
+		return fmt.Errorf("invalid VOLUME_ORDER: %w", err)
+	}
 
 	for key, val := range r.Options {
 		switch key {
@@ -52,7 +58,7 @@ func (d *rbdDriver) Create(r *volume.CreateRequest) error {
 
 	err = d.Connect()
 	if err != nil {
-		return fmt.Errorf("volume-rbd Name=%s Request=Create Message=unable to connect to rbd pool", err)
+		return fmt.Errorf("volume-rbd Name=%s Request=Create Message=unable to connect to rbd pool: %w", r.Name, err)
 	}
 	defer d.Shutdown()
 
