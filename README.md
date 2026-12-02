@@ -83,11 +83,12 @@ The Build plugin image workflow builds the runtime for `linux/amd64` and
 uploads a bundle containing `config.json`, `rootfs/`, and
 `source-commit.txt`, together with a SHA-256 checksum. Pull request artifacts
 identify the checked-out merge commit. After tests pass on `master`, the
-runtime container image is also published to
-`ghcr.io/serotonie/docker-volume-rbd` with `latest` and `sha-<commit>` tags.
-The runtime image is not an installable Docker managed plugin: use the bundle
-to create a plugin. Nothing is installed automatically; successful CI does not
-establish production readiness.
+managed Docker plugin is published to `ghcr.io/serotonie/docker-volume-rbd`
+with `latest` and `sha-<commit>` tags. A manually dispatched build can publish
+a SHA-tagged plugin from another branch, but never changes `latest`. The CI
+installs the SHA-tagged plugin disabled as a publication check; it never
+enables it. GHCR may require authentication. Successful CI does not establish
+production readiness.
 
 ### 2 - Install the plugin
 
