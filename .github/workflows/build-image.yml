@@ -25,8 +25,6 @@ jobs:
       - name: Build runtime image
         run: >-
           docker build --platform linux/amd64 --target runtime
-          --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}"
-          --label "org.opencontainers.image.revision=${{ github.sha }}"
           --tag docker-volume-rbd-runtime .
 
       - name: Package plugin bundle
@@ -49,6 +47,12 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+      - name: Validate managed plugin
+        run: |
+          docker plugin create rbd-ci-validation:latest bundle
+          test "$(docker plugin inspect -f '{{.Enabled}}' rbd-ci-validation:latest)" = "false"
+          docker plugin rm rbd-ci-validation:latest
+
       - name: Run tests before publishing
         if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
         run: |
@@ -64,13 +68,17 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Publish runtime image
+      - name: Publish managed plugin
         if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
         shell: bash
         run: |
           set -euo pipefail
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          docker tag docker-volume-rbd-runtime "$image:sha-$GITHUB_SHA"
-          docker push "$image:sha-$GITHUB_SHA"
-          docker tag docker-volume-rbd-runtime "$image:latest"
-          docker push "$image:latest"
+          docker plugin create "$image:sha-$GITHUB_SHA" bundle
+          docker plugin push "$image:sha-$GITHUB_SHA"
+          docker plugin install --disable --grant-all-permissions \
+            --alias rbd-ci-download:latest "$image:sha-$GITHUB_SHA"
+          test "$(docker plugin inspect -f '{{.Enabled}}' rbd-ci-download:latest)" = "false"
+          docker plugin rm rbd-ci-download:latest
+          docker plugin create "$image:latest" bundle
+          docker plugin push "$image:latest"
