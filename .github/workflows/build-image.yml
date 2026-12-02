@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: plugin-image-${{ github.ref }}
+  group: plugin-image-${{ github.ref == 'refs/heads/master' && 'master' || format('{0}-{1}', github.event_name, github.ref) }}
   cancel-in-progress: true
 
 jobs:
