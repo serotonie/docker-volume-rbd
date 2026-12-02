@@ -13,8 +13,10 @@ type fakeMountBackend struct {
 	mapped     bool
 	mounts     int
 	unmounts   int
+	remounts   int
 	verifyErr  error
 	unmountErr error
+	remountErr error
 }
 
 func (b *fakeMountBackend) isMounted(string) (bool, error) { return b.mounted, nil }
@@ -24,6 +26,14 @@ func (b *fakeMountBackend) verifyMountedDevice(string, string) error {
 		return errors.New("not mounted")
 	}
 	return b.verifyErr
+}
+func (b *fakeMountBackend) remountMappedDevice(string, string) error {
+	b.remounts++
+	if b.remountErr != nil {
+		return b.remountErr
+	}
+	b.mounted = true
+	return nil
 }
 func (b *fakeMountBackend) MountRbdImage(string) (string, string, error) {
 	b.mounts++
@@ -122,6 +132,27 @@ func TestMappedImageAt(t *testing.T) {
 	}
 	if _, err := mappedImageAt(root, "pool", "ns", "volume"); err == nil {
 		t.Fatal("incomplete sysfs entry accepted")
+	}
+}
+
+func TestDeviceMapsImage(t *testing.T) {
+	dir := t.TempDir()
+	for name, value := range map[string]string{"pool": "rbd\n", "name": "volume\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := deviceMapsImage(dir, "rbd", "", "volume"); err != nil || !got {
+		t.Fatalf("matching device = %v, err = %v", got, err)
+	}
+	if got, err := deviceMapsImage(dir, "rbd", "", "other"); err != nil || got {
+		t.Fatalf("other image = %v, err = %v", got, err)
+	}
+	if _, err := deviceMapsImage(dir, "rbd", "ns", "volume"); err == nil {
+		t.Fatal("accepted a device without namespace information for a namespaced image")
+	}
+	if _, err := deviceMapsImage(filepath.Join(dir, "missing"), "rbd", "", "volume"); err == nil {
+		t.Fatal("accepted a missing device")
 	}
 }
 
@@ -237,6 +268,31 @@ func TestReconcileMountState(t *testing.T) {
 	b.mounted = false
 	if got, err := reconcileMountState(saved, true, map[string]struct{}{}, b); err != nil || len(got) != 0 {
 		t.Fatalf("stale clean state = %#v, err = %v", got, err)
+	}
+}
+
+func TestReconcileRemountsMappedVolumeAfterPluginStop(t *testing.T) {
+	saved := mountTracker{
+		"test": {
+			mountpoint: "/mnt/volumes/test",
+			device:     "/dev/rbd1",
+			ids:        map[string]struct{}{"container": {}},
+		},
+	}
+	b := &fakeMountBackend{mapped: true}
+	got, err := reconcileMountState(saved, true, map[string]struct{}{}, b)
+	if err != nil || b.remounts != 1 || got["test"] == nil || len(got["test"].ids) != 1 {
+		t.Fatalf("reconcile = %#v, remounts = %d, err = %v", got, b.remounts, err)
+	}
+
+	b = &fakeMountBackend{mapped: true, remountErr: errors.New("device mismatch")}
+	if _, err := reconcileMountState(saved, true, map[string]struct{}{}, b); err == nil {
+		t.Fatal("accepted a mapped volume that could not be remounted")
+	}
+
+	b = &fakeMountBackend{mapped: true, verifyErr: errors.New("wrong device")}
+	if _, err := reconcileMountState(saved, true, map[string]struct{}{}, b); err == nil {
+		t.Fatal("accepted a remount that did not match the tracked device")
 	}
 }
 

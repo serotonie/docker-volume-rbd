@@ -63,13 +63,20 @@ workloads. Existing ext4 MMP settings are not changed by this driver.
 
 Multiple Docker mount IDs on the same host are tracked until the last ID is
 unmounted. The driver journals these references under
-`/mnt/volumes/.docker-volume-rbd/` and attempts to reconcile them against
-visible mounts and mappings at startup. The persistence of the propagated
-mount and recovery after plugin or Docker restarts still require integration
-testing. Unknown or inconsistent mounts require operator reconciliation;
-do not force unmap, break locks, or clear a blocklist based only on Swarm
-status. Timeouts terminate the command process group, but kernel operations
-and their side effects must still be checked after failure.
+`/mnt/volumes/.docker-volume-rbd/` and reconciles them against visible mounts
+and mappings at startup. Docker unmounts the propagated mount when a plugin is
+stopped while containers keep using the filesystem; if a journaled volume is
+still mapped by this host for the same image, the driver mounts the tracked
+device again at startup. Unknown or inconsistent mounts require operator
+reconciliation; do not force unmap, break locks, or clear a blocklist based
+only on Swarm status. Timeouts terminate the command process group, but kernel
+operations and their side effects must still be checked after failure.
+
+Host mounts use `rslave` propagation. Docker starts volume plugins with a
+shared root, so without it the paths masked by Docker inside the plugin (for
+example under `/sys`) propagate back to the host and accumulate on each plugin
+start until mounts are exhausted. Hosts that ran an older configuration keep
+these leaked mounts until they are rebooted.
 
 Failed image initialization leaves the image in Ceph for manual inspection
 rather than deleting it automatically. `docker volume rm` removes the

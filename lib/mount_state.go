@@ -166,7 +166,11 @@ func reconcileMountState(saved mountTracker, hasState bool, liveMounts map[strin
 		if !mounted && !mapped {
 			continue
 		}
-		if !mounted || !mapped {
+		if !mounted {
+			if err := backend.remountMappedDevice(name, current.device); err != nil {
+				return nil, fmt.Errorf("cannot restore mount for mapped volume %s: %w", name, err)
+			}
+		} else if !mapped {
 			return nil, fmt.Errorf("incomplete mount or mapping for %s; manual reconciliation required", name)
 		}
 		if err := backend.verifyMountedDevice(name, current.device); err != nil {

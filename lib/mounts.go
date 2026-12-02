@@ -15,6 +15,7 @@ type mountBackend interface {
 	isMounted(name string) (bool, error)
 	isMapped(name string) (bool, error)
 	verifyMountedDevice(name, device string) error
+	remountMappedDevice(name, device string) error
 	MountRbdImage(name string) (mountpoint, device string, err error)
 	FreeUpRbdImage(name, device string) error
 }
@@ -129,32 +130,39 @@ func (d *rbdDriver) isMounted(name string) (bool, error) {
 	return mountInfoContains(f, d.GetMountPointPath(name))
 }
 
+func deviceMapsImage(dir, pool, namespace, name string) (bool, error) {
+	read := func(field string) (string, error) {
+		value, err := os.ReadFile(filepath.Join(dir, field))
+		return strings.TrimSpace(string(value)), err
+	}
+	actualPool, err := read("pool")
+	if err != nil {
+		return false, err
+	}
+	actualName, err := read("name")
+	if err != nil {
+		return false, err
+	}
+	actualNamespace, err := read("pool_ns")
+	if err != nil {
+		if !os.IsNotExist(err) || namespace != "" {
+			return false, err
+		}
+	}
+	return actualPool == pool && actualNamespace == namespace && actualName == name, nil
+}
+
 func mappedImageAt(root, pool, namespace, name string) (bool, error) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return false, err
 	}
 	for _, entry := range entries {
-		dir := filepath.Join(root, entry.Name())
-		read := func(field string) (string, error) {
-			value, err := os.ReadFile(filepath.Join(dir, field))
-			return strings.TrimSpace(string(value)), err
-		}
-		actualPool, err := read("pool")
+		matches, err := deviceMapsImage(filepath.Join(root, entry.Name()), pool, namespace, name)
 		if err != nil {
 			return false, err
 		}
-		actualName, err := read("name")
-		if err != nil {
-			return false, err
-		}
-		actualNamespace, err := read("pool_ns")
-		if err != nil {
-			if !os.IsNotExist(err) || namespace != "" {
-				return false, err
-			}
-		}
-		if actualPool == pool && actualNamespace == namespace && actualName == name {
+		if matches {
 			return true, nil
 		}
 	}
@@ -194,4 +202,28 @@ func (d *rbdDriver) verifyMountedDevice(name, device string) error {
 		return fmt.Errorf("mount for %s no longer matches %s; manual reconciliation required", name, device)
 	}
 	return nil
+}
+
+// Docker unmounts the propagated mount when a plugin stops, while running
+// containers keep the filesystem and this host's exclusive mapping in use.
+// Mounting the same mapped device again reuses that filesystem instance.
+func (d *rbdDriver) remountMappedDevice(name, device string) error {
+	if !rbdDevicePath.MatchString(device) {
+		return fmt.Errorf("invalid tracked device %q", device)
+	}
+	sysfs := filepath.Join("/sys/bus/rbd/devices", strings.TrimPrefix(device, "/dev/rbd"))
+	matches, err := deviceMapsImage(sysfs, d.conf["pool"], d.conf["namespace"], name)
+	if err != nil {
+		return fmt.Errorf("cannot inspect tracked device %s: %w", device, err)
+	}
+	if !matches {
+		return fmt.Errorf("tracked device %s does not map %s; manual reconciliation required", device, name)
+	}
+	if err := os.MkdirAll(d.GetMountPointPath(name), 0775); err != nil {
+		return fmt.Errorf("unable to make mountpoint for %s: %w", name, err)
+	}
+	if err := d.mountImage(name, device, os.Getenv("MOUNT_OPTIONS")); err != nil {
+		return fmt.Errorf("unable to remount %s from %s: %w", name, device, err)
+	}
+	return d.verifyMountedDevice(name, device)
 }

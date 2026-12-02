@@ -113,7 +113,8 @@
       "destination": "/lib/modules",
       "type": "bind",
       "options": [
-        "rbind"
+        "rbind",
+        "rslave"
       ]
     },
     {
@@ -121,8 +122,8 @@
       "destination": "/dev",
       "type": "bind",
       "options": [
-        "shared",
-        "rbind"
+        "rbind",
+        "rslave"
       ]
     },
     {
@@ -130,7 +131,8 @@
       "destination": "/etc/ceph",
       "type": "bind",
       "options": [
-        "rbind"
+        "rbind",
+        "rslave"
       ]
     },
     {
@@ -138,7 +140,8 @@
       "destination": "/sys",
       "type": "bind",
       "options": [
-        "rbind"
+        "rbind",
+        "rslave"
       ]
     }
   ],
