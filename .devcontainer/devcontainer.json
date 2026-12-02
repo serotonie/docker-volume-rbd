@@ -1,0 +1,13 @@
+{
+  "name": "Docker RBD driver (Ceph Tentacle)",
+  "build": {
+    "dockerfile": "../Dockerfile",
+    "context": "..",
+    "target": "dev"
+  },
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspace,type=bind",
+  "workspaceFolder": "/workspace",
+  "containerEnv": {
+    "GOFLAGS": "-tags=tentacle"
+  }
+}

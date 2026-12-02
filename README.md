@@ -2,6 +2,10 @@
 
 Docker Engine managed plugin to for RBD volumes.
 
+This fork targets Ceph Tentacle. It uses exclusive krbd mappings, but is not yet
+validated for production or automatic crash failover. Do not replace a running
+plugin without testing recovery and fencing on an isolated cluster.
+
 This plugins is managed using Docker Engine plugin system.
 [https://docs.docker.com/engine/extend/](https://docs.docker.com/engine/extend/)
 
@@ -22,7 +26,6 @@ This plugins is managed using Docker Engine plugin system.
 ```conf
 LOG_LEVEL=[0:ErrorLevel; 1:WarnLevel; 2:InfoLevel; 3:DebugLevel] defaults to 0
 
-RBD_CONF_DEVICE_MAP_ROOT="/dev/rbd"
 RBD_CONF_POOL="ssd"
 RBD_CONF_CLUSTER=ceph
 RBD_CONF_KEYRING_USER=client.admin
@@ -36,6 +39,51 @@ VOLUME_MKFS_OPTIONS="-O mmp"
 VOLUME_SIZE="512"
 VOLUME_ORDER="22"
 ```
+
+The device returned by `rbd map` is used directly. The old
+`RBD_CONF_DEVICE_MAP_ROOT` setting is retained for compatibility but is ignored.
+
+### Exclusive mappings and recovery
+
+Every image is mapped with `rbd map --exclusive`. This requires an image with
+the `exclusive-lock` feature, a kernel supporting exclusive krbd mappings, and
+Ceph credentials able to blocklist a stale client (normally `profile rbd`).
+Mapping fails if exclusivity cannot be acquired. An exclusive mapping prevents
+cooperative lock handover while its owner is alive; Ceph may blocklist an
+unresponsive previous owner before breaking its lock. Fencing requires a
+healthy Ceph quorum and correctly configured permissions. It does not fence
+non-storage side effects of a host or application.
+
+Do not mix legacy non-exclusive mappings with this driver. In particular, a
+legacy owner may release its lock cooperatively while its filesystem remains
+mounted. Before migration, stop the workloads and verify that no legacy
+mappings remain on **any** host. Test the actual image features, Ceph identity,
+kernel versions and crash recovery separately before scheduling production
+workloads. Existing ext4 MMP settings are not changed by this driver.
+
+Multiple Docker mount IDs on the same host are tracked until the last ID is
+unmounted. The driver journals these references under
+`/mnt/volumes/.docker-volume-rbd/` and attempts to reconcile them against
+visible mounts and mappings at startup. The persistence of the propagated
+mount and recovery after plugin or Docker restarts still require integration
+testing. Unknown or inconsistent mounts require operator reconciliation;
+do not force unmap, break locks, or clear a blocklist based only on Swarm
+status. Timeouts terminate the command process group, but kernel operations
+and their side effects must still be checked after failure.
+
+Failed image initialization leaves the image in Ceph for manual inspection
+rather than deleting it automatically. `docker volume rm` removes the
+underlying RBD image; it is refused when this host has a matching mount or
+mapping, but callers must also ensure no other host or application needs it.
+Keep and test backups.
+
+### CI bundle
+
+The Build plugin image workflow builds the runtime for `linux/amd64` and
+uploads a bundle containing `config.json`, `rootfs/`, and
+`source-commit.txt`, together with a SHA-256 checksum. Pull request artifacts
+identify the checked-out merge commit. The bundle is not automatically
+published or installed; successful CI does not establish production readiness.
 
 ### 2 - Install the plugin
 
@@ -66,7 +114,7 @@ echo "rbd" >> /etc/modules
 
 ```conf
 fstype: optional, defauls to conf VOLUME_FSTYPE 'ext4'
-mkfsOptions: optional, defaults to conf VOLUME_MKFS_OPTIONS value '-O mmp' (Multiple Mount Protection)
+mkfsOptions: optional, defaults to conf VOLUME_MKFS_OPTIONS value '-O mmp' (Multiple Mount Protection); whitespace separates arguments, shell quoting is not supported
 mountOptions: optional, defaults to conf MOUNT_OPTIONS value '--options=noatime'
 size: optional, defaults to conf VOLUME_SIZE value 512 (512MB)
 order: optional, defaults to conf VOLUME_ORDER value '22' (4KB Objects)
@@ -251,11 +299,26 @@ Incompatible backwards changes:
 
 ## Developing
 
-You can build and publish the plugin with:
+Open this repository in the included devcontainer to obtain Go and the Ceph
+Tentacle development libraries. The devcontainer does not mount host Ceph
+configuration or devices. Run unit tests without a cluster:
 
 ```bash
-make all
+go test ./...
 ```
+
+The devcontainer sets the `tentacle` go-ceph build tag via `GOFLAGS`. When
+building outside it, use `go test -tags tentacle ./...`. The runtime Dockerfile
+also builds with that tag and uses Tentacle client libraries.
+
+Build the runtime image without installing or enabling a plugin:
+
+```bash
+docker build -t docker-volume-rbd:tentacle .
+```
+
+The legacy `make all` and `make upgrade` targets create, remove, or upgrade
+Docker plugins and are not safe to run on a production host.
 
 ### Vendor dependencies
 

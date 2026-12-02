@@ -59,6 +59,6 @@ upgrade:
 .PHONY: dev
 dev:
 	@echo "### docker build: dev ${PLUGIN_PLATFORM} image with golang deps"
-	@docker build --platform ${PLUGIN_PLATFORM} -q -t ${PLUGIN_NAME}:dev --target go-builder .
+	@docker build --platform ${PLUGIN_PLATFORM} -q -t ${PLUGIN_NAME}:dev --target dev .
 	@echo "### launching interactive shell"
-	@docker run --rm -it -v ${PWD}:/go/src/github.com/wetopi/docker-volume-rbd ${PLUGIN_NAME}:dev bash
+	@docker run --rm -it -e GOFLAGS=-tags=tentacle -v ${PWD}:/workspace ${PLUGIN_NAME}:dev bash

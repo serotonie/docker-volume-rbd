@@ -1,35 +1,34 @@
 package dockerVolumeRbd
 
 import (
-	"github.com/sirupsen/logrus"
+	"errors"
+	"fmt"
 	"github.com/ceph/go-ceph/rados"
 	"github.com/ceph/go-ceph/rbd"
+	"github.com/sirupsen/logrus"
 	"github.com/wetopi/docker-volume-rbd/lib/try"
-	"sync"
-	"path/filepath"
-	"fmt"
-	"os/exec"
-	"time"
-	"regexp"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sync"
+	"time"
 )
 
 type rbdDriver struct {
-	root  string            // scratch dir for mounts for this plugin
-	conf  map[string]string // ceph config params
+	root string            // scratch dir for mounts for this plugin
+	conf map[string]string // ceph config params
 
-	sync.RWMutex            // mutex to guard operations that change volume maps or use conn
+	sync.RWMutex // mutex to guard operations that change volume maps or use conn
 
-	conn  *rados.Conn       // create a connection for each API operation
-	ioctx *rados.IOContext  // context for requested pool
+	conn   *rados.Conn      // create a connection for each API operation
+	ioctx  *rados.IOContext // context for requested pool
+	mounts mountTracker
 }
 
 var (
-	rbdUnmapBusyRegexp = regexp.MustCompile(`^exit status 16$`)
-    rbdHasNoWatchersRegexp = regexp.MustCompile(`^Watchers: none$`)
 	rbdBusyRegexp = regexp.MustCompile(`ret=-16$`)
 )
-
 
 // newDriver factory
 // builds the driver struct,
@@ -38,15 +37,21 @@ func NewDriver() (error, *rbdDriver) {
 	logrus.Debugf("volume-rbd Message=launching rbd driver")
 
 	driver := &rbdDriver{
-		root: filepath.Join("/mnt", "volumes"),
-		conf: make(map[string]string),
+		root:   filepath.Join("/mnt", "volumes"),
+		conf:   make(map[string]string),
+		mounts: make(mountTracker),
 	}
 
 	driver.configure()
+	if err := os.MkdirAll(driver.root, 0755); err != nil {
+		return fmt.Errorf("unable to create mount root %s: %w", driver.root, err), nil
+	}
+	if err := driver.restoreMountState(); err != nil {
+		return fmt.Errorf("unable to reconcile persisted mount state: %w", err), nil
+	}
 
 	return nil, driver
 }
-
 
 // connect builds up the ceph connection
 func (d *rbdDriver) Connect() error {
@@ -93,7 +98,6 @@ func (d *rbdDriver) Connect() error {
 	return nil
 }
 
-
 func (d *rbdDriver) Shutdown() {
 	logrus.Debugf("volume-rbd Message=connection shutdown from ceph")
 
@@ -105,7 +109,6 @@ func (d *rbdDriver) Shutdown() {
 	}
 }
 
-
 func (d *rbdDriver) RbdImageExists(imageName string) (error, bool) {
 	logrus.Debugf("volume-rbd Name=%s Message=checking if exists rbd image in pool(%s)", imageName, d.conf["pool"])
 
@@ -115,25 +118,22 @@ func (d *rbdDriver) RbdImageExists(imageName string) (error, bool) {
 
 	img := rbd.GetImage(d.ioctx, imageName)
 	err := img.Open(true)
-	defer img.Close()
-
 	if err != nil {
 		if err == rbd.RbdErrorNotFound {
 			return nil, false
 		}
 		return err, false
 	}
+	defer img.Close()
 	return nil, true
 }
-
 
 func (d *rbdDriver) GetRbdImages() (err error, imageNames []string) {
 
 	imageNames, err = rbd.GetImageNames(d.ioctx)
 
-    return err, imageNames
+	return err, imageNames
 }
-
 
 func (d *rbdDriver) CreateRbdImage(imageName string, size uint64, order int, fstype string, mkfsOptions string) error {
 	logrus.Debugf("volume-rbd Name=%s Message=create image in pool(%s) with size(%dMB) and fstype(%s)", imageName, d.conf["pool"], size, fstype)
@@ -144,7 +144,6 @@ func (d *rbdDriver) CreateRbdImage(imageName string, size uint64, order int, fst
 		return fmt.Errorf("unable to find mkfs.(%s): %s", fstype, err)
 	}
 
-
 	// create the image
 	sizeInBytes := size * 1024 * 1024
 	_, err = rbd.Create(d.ioctx, imageName, sizeInBytes, order)
@@ -152,30 +151,25 @@ func (d *rbdDriver) CreateRbdImage(imageName string, size uint64, order int, fst
 		return err
 	}
 
-
 	// map to kernel to let initialize fs
-	err = d.mapImage(imageName)
+	device, err := d.mapImage(imageName)
 	if err != nil {
-		defer d.removeRbdImage(imageName)
-		return err
+		return fmt.Errorf("image created but mapping failed; manual reconciliation required: %w", err)
 	}
 
 	// make the filesystem (give it some time)
-	device := d.getTheDevice(imageName)
-	_, err = shWithTimeout(5 * time.Minute, mkfs, mkfsOptions, device)
+	err = formatDevice(mkfs, mkfsOptions, device)
 	if err != nil {
-		d.unmapImage(imageName)
-		defer d.removeRbdImage(imageName)
-		return err
+		unmapErr := d.unmapDevice(device)
+		return fmt.Errorf("filesystem creation failed; image retained for manual reconciliation: %w", errors.Join(err, unmapErr))
 	}
 
-
 	// leave the image unmaped
-	defer d.unmapImage(imageName)
-
+	if err := d.unmapDevice(device); err != nil {
+		return fmt.Errorf("filesystem created but device could not be unmapped: %w", err)
+	}
 	return nil
 }
-
 
 func (d *rbdDriver) RemoveRbdImageWithRetries(imageName string) error {
 
@@ -184,7 +178,7 @@ func (d *rbdDriver) RemoveRbdImageWithRetries(imageName string) error {
 		err = d.removeRbdImage(imageName)
 
 		if err != nil && rbdBusyRegexp.MatchString(err.Error()) {
-			const MAX_ATTEMPTS = 3;
+			const MAX_ATTEMPTS = 3
 			time.Sleep(2 * time.Second)
 
 			return attempt < MAX_ATTEMPTS, err
@@ -196,82 +190,48 @@ func (d *rbdDriver) RemoveRbdImageWithRetries(imageName string) error {
 	return err
 }
 
-
-func (d *rbdDriver) MountRbdImage(imageName string) (err error, mountpoint string) {
+func (d *rbdDriver) MountRbdImage(imageName string) (mountpoint, device string, err error) {
 	logrus.Debugf("volume-rbd Name=%s Message=MountRbdImage map and mount", imageName)
-
-
-    err = d.errIfRbdImageHasWatchers(imageName)
+	device, err = d.mapImage(imageName)
 	if err != nil {
-        logrus.Warnf("volume-rbd Name=%s Message=MountRbdImage image has watchers:", imageName, err)
+		return "", "", fmt.Errorf("unable to map %s: %w", imageName, err)
 	}
-
-
-
-	err = d.mapImage(imageName)
-	if err != nil {
-		return fmt.Errorf("unable to map: %s", imageName, err), ""
-	}
-
 
 	// check for mountdir - create if necessary
 	mountpoint = d.GetMountPointPath(imageName)
-	err = os.MkdirAll(mountpoint, os.ModeDir | os.FileMode(int(0775)))
+	err = os.MkdirAll(mountpoint, os.ModeDir|os.FileMode(int(0775)))
 	if err != nil {
-		defer d.FreeUpRbdImage(imageName)
-		return fmt.Errorf("unable to make mountpoint: %s", mountpoint, err), ""
+		return "", "", fmt.Errorf("unable to make mountpoint %s: %w", mountpoint, errors.Join(err, d.unmapDevice(device)))
 	}
-
 
 	// mount
 	mountOptions := os.Getenv("MOUNT_OPTIONS")
-	err = d.mountImage(imageName, mountOptions)
+	err = d.mountImage(imageName, device, mountOptions)
 	if err != nil {
-		defer d.FreeUpRbdImage(imageName)
-		return fmt.Errorf("unable to mount: %s", err), ""
+		mounted, checkErr := d.isMounted(imageName)
+		if checkErr != nil || mounted {
+			return "", "", fmt.Errorf("mount failed and state is uncertain; manual reconciliation required: %w", errors.Join(err, checkErr))
+		}
+		return "", "", fmt.Errorf("unable to mount: %w", errors.Join(err, d.unmapDevice(device)))
 	}
 
-	return err, mountpoint
+	return mountpoint, device, nil
 
 }
 
-/**
- * Freeing Up an RBD image means
- * unmount + unmap and remove mountpoint
- *
- * We do all this silently, we want the freeUp process idempotent
- */
-func (d *rbdDriver) FreeUpRbdImage(imageName string) error {
+func (d *rbdDriver) FreeUpRbdImage(imageName, device string) error {
 	logrus.Debugf("volume-rbd Name=%s Message=free up image", imageName)
-
-
-    // silently unmount
-    err := d.unmountDevice(imageName)
-    if err != nil {
-        logrus.Warnf("volume-rbd Name=%s Message=unable to unmount:", imageName, err)
-    }
-
-
-    // silently unmap
-    err = d.unmapImage(imageName)
-    if err != nil {
-        logrus.Warnf("volume-rbd Name=%s Message=unable to unmap:", imageName, err)
-    }
-
-
-	// silently remove mountpoint
-	mountpoint := d.GetMountPointPath(imageName)
-
-    err = os.Remove(mountpoint)
-    if err != nil {
-        logrus.Warnf("volume-rbd Name=%s Message=unable to remove mountpoint(%s): %s", imageName, mountpoint, err)
-    }
-
-
+	if err := d.unmountDevice(imageName); err != nil {
+		return fmt.Errorf("unable to unmount %s: %w", imageName, err)
+	}
+	if err := d.unmapDevice(device); err != nil {
+		return fmt.Errorf("unable to unmap %s: %w", device, err)
+	}
+	if err := os.Remove(d.GetMountPointPath(imageName)); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("unable to remove mountpoint for %s: %w", imageName, err)
+	}
 	return nil
 }
-
-
 
 // returns the expected path inside plugin container. The named "propagated mount"
 func (d *rbdDriver) GetMountPointPath(imageName string) string {
