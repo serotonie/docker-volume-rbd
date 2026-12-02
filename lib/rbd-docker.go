@@ -214,6 +214,9 @@ func (d *rbdDriver) Mount(r *volume.MountRequest) (*volume.MountResponse, error)
 	if err != nil {
 		return &volume.MountResponse{}, fmt.Errorf("volume-rbd Name=%s Request=Mount Message= %s", r.Name, err)
 	}
+	if err := d.persistMountState(); err != nil {
+		return &volume.MountResponse{}, fmt.Errorf("volume-rbd Name=%s Request=Mount Message= unable to persist mount state: %w", r.Name, err)
+	}
 
 	return &volume.MountResponse{Mountpoint: mountpoint}, nil
 }
@@ -224,7 +227,13 @@ func (d *rbdDriver) Unmount(r *volume.UnmountRequest) error {
 	d.Lock()
 	defer d.Unlock()
 
-	return d.mounts.unmount(d, r.Name, r.ID)
+	if err := d.mounts.unmount(d, r.Name, r.ID); err != nil {
+		return err
+	}
+	if err := d.persistMountState(); err != nil {
+		return fmt.Errorf("volume-rbd Name=%s Request=Unmount Message= unable to persist mount state: %w", r.Name, err)
+	}
+	return nil
 }
 
 func (d *rbdDriver) Capabilities() *volume.CapabilitiesResponse {

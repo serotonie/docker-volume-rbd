@@ -62,19 +62,28 @@ kernel versions and crash recovery separately before scheduling production
 workloads. Existing ext4 MMP settings are not changed by this driver.
 
 Multiple Docker mount IDs on the same host are tracked until the last ID is
-unmounted. These references are **not persistent** across plugin restarts.
-After a restart, or if mapping/mounting/cleanup has an ambiguous result, the
-driver refuses to adopt or detach an existing mount or mapping. An operator
-must stop affected workloads and reconcile the mount, mapping, and Ceph lock
-state before retrying. Do not force unmap, break locks, or clear a blocklist
-based only on Swarm status. Timeouts terminate the command process group, but
-kernel operations and their side effects must still be checked after failure.
+unmounted. The driver journals these references under
+`/mnt/volumes/.docker-volume-rbd/` and attempts to reconcile them against
+visible mounts and mappings at startup. The persistence of the propagated
+mount and recovery after plugin or Docker restarts still require integration
+testing. Unknown or inconsistent mounts require operator reconciliation;
+do not force unmap, break locks, or clear a blocklist based only on Swarm
+status. Timeouts terminate the command process group, but kernel operations
+and their side effects must still be checked after failure.
 
 Failed image initialization leaves the image in Ceph for manual inspection
 rather than deleting it automatically. `docker volume rm` removes the
 underlying RBD image; it is refused when this host has a matching mount or
 mapping, but callers must also ensure no other host or application needs it.
 Keep and test backups.
+
+### CI bundle
+
+The Build plugin image workflow builds the runtime for `linux/amd64` and
+uploads a bundle containing `config.json`, `rootfs/`, and
+`source-commit.txt`, together with a SHA-256 checksum. Pull request artifacts
+identify the checked-out merge commit. The bundle is not automatically
+published or installed; successful CI does not establish production readiness.
 
 ### 2 - Install the plugin
 

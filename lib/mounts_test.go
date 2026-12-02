@@ -139,12 +139,119 @@ func TestMountInfoContainsEscapedPath(t *testing.T) {
 func TestInvalidMountRequests(t *testing.T) {
 	m := make(mountTracker)
 	b := &fakeMountBackend{}
-	for _, name := range []string{"", ".", "..", "../test", "a/b"} {
+	for _, name := range []string{"", ".", "..", "../test", "a/b", mountStateDirectory} {
 		if _, err := m.mount(b, name, "id"); err == nil {
 			t.Fatalf("accepted volume name %q", name)
 		}
 	}
 	if _, err := m.mount(b, "test", ""); err == nil {
 		t.Fatal("accepted empty mount ID")
+	}
+}
+
+func TestMountStateRoundTrip(t *testing.T) {
+	root := t.TempDir()
+	path := mountStatePath(root)
+	want := mountTracker{
+		"test": {
+			mountpoint: filepath.Join(root, "test"),
+			device:     "/dev/rbd7",
+			ids:        map[string]struct{}{"b": {}, "a": {}},
+		},
+	}
+	if err := saveMountState(path, want); err != nil {
+		t.Fatal(err)
+	}
+	got, exists, err := loadMountState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !exists || len(got) != 1 || got["test"] == nil {
+		t.Fatalf("loaded state = %#v, exists = %v", got, exists)
+	}
+	if got["test"].mountpoint != want["test"].mountpoint ||
+		got["test"].device != want["test"].device ||
+		len(got["test"].ids) != 2 {
+		t.Fatalf("loaded volume state = %#v", got["test"])
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("state file permissions = %o, want 600", info.Mode().Perm())
+	}
+}
+
+func TestLoadMountStateMissingOrInvalid(t *testing.T) {
+	root := t.TempDir()
+	path := mountStatePath(root)
+	if got, exists, err := loadMountState(path); err != nil || exists || len(got) != 0 {
+		t.Fatalf("missing state = %#v, exists = %v, err = %v", got, exists, err)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, content := range []string{
+		"{",
+		`{"version":99,"volumes":{}}`,
+	} {
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, exists, err := loadMountState(path); err == nil || !exists {
+			t.Fatalf("accepted invalid state %q: exists = %v, err = %v", content, exists, err)
+		}
+	}
+}
+
+func TestReconcileMountState(t *testing.T) {
+	saved := mountTracker{
+		"test": {
+			mountpoint: "/mnt/volumes/test",
+			device:     "/dev/rbd1",
+			ids:        map[string]struct{}{"container": {}},
+		},
+	}
+	live := map[string]struct{}{"test": {}}
+	b := &fakeMountBackend{mounted: true, mapped: true}
+
+	got, err := reconcileMountState(saved, true, live, b)
+	if err != nil || len(got) != 1 || got["test"] == nil {
+		t.Fatalf("reconcile = %#v, err = %v", got, err)
+	}
+
+	if _, err := reconcileMountState(saved, false, live, b); err == nil {
+		t.Fatal("accepted a live mount without a journal")
+	}
+	if _, err := reconcileMountState(saved, true, map[string]struct{}{}, b); err == nil {
+		t.Fatal("accepted a mount absent from mountinfo")
+	}
+
+	b.mapped = false
+	if _, err := reconcileMountState(saved, true, live, b); err == nil {
+		t.Fatal("accepted a mounted filesystem without its RBD mapping")
+	}
+
+	b.mounted = false
+	if got, err := reconcileMountState(saved, true, map[string]struct{}{}, b); err != nil || len(got) != 0 {
+		t.Fatalf("stale clean state = %#v, err = %v", got, err)
+	}
+}
+
+func TestMountedVolumeNames(t *testing.T) {
+	info := "26 21 8:1 / /mnt/volumes/a\\040b rw - ext4 /dev/rbd1 rw\n"
+	names, err := mountedVolumeNames(strings.NewReader(info), "/mnt/volumes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := names["a b"]; !ok || len(names) != 1 {
+		t.Fatalf("mounted volume names = %#v", names)
+	}
+
+	nested := "26 21 8:1 / /mnt/volumes/test/child rw - ext4 /dev/rbd1 rw\n"
+	if _, err := mountedVolumeNames(strings.NewReader(nested), "/mnt/volumes"); err == nil {
+		t.Fatal("accepted an untracked nested mount")
 	}
 }

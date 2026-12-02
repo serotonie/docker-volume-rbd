@@ -25,13 +25,15 @@ type mountedVolume struct {
 	ids        map[string]struct{}
 }
 
-// State is deliberately not reconstructed after a plugin restart: an unknown
-// mount must be reconciled by an operator rather than detached blindly.
+// Unknown mounts must be reconciled by an operator rather than detached blindly.
 type mountTracker map[string]*mountedVolume
 
 func validateVolumeName(name string) error {
 	if name == "" || name == "." || name == ".." || filepath.Base(name) != name {
 		return fmt.Errorf("invalid volume name %q", name)
+	}
+	if name == mountStateDirectory {
+		return fmt.Errorf("volume name %q is reserved for driver state", name)
 	}
 	return nil
 }

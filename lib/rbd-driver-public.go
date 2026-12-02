@@ -43,6 +43,12 @@ func NewDriver() (error, *rbdDriver) {
 	}
 
 	driver.configure()
+	if err := os.MkdirAll(driver.root, 0755); err != nil {
+		return fmt.Errorf("unable to create mount root %s: %w", driver.root, err), nil
+	}
+	if err := driver.restoreMountState(); err != nil {
+		return fmt.Errorf("unable to reconcile persisted mount state: %w", err), nil
+	}
 
 	return nil, driver
 }

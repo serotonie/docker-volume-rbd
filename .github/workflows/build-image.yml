@@ -1,0 +1,39 @@
+name: Build plugin image
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Build runtime image
+        run: docker build --platform linux/amd64 --target runtime --tag docker-volume-rbd-runtime .
+
+      - name: Package plugin bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bundle/rootfs dist
+          cp config.json bundle/config.json
+          git rev-parse HEAD > bundle/source-commit.txt
+          container_id="$(docker create docker-volume-rbd-runtime)"
+          trap 'docker rm "$container_id" >/dev/null' EXIT
+          docker export "$container_id" | tar -xf - -C bundle/rootfs
+          tar -czf dist/docker-volume-rbd-linux-amd64.tar.gz -C bundle .
+          (cd dist && sha256sum docker-volume-rbd-linux-amd64.tar.gz > SHA256SUMS)
+
+      - name: Upload plugin bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-volume-rbd-linux-amd64
+          path: dist/
+          if-no-files-found: error
